@@ -1,9 +1,9 @@
-const CACHE_NAME = 'caddyshot-v20';
+const CACHE_NAME = 'caddyshot-v22';
 const LOCAL_HTML = ['./', './index.html', './manifest.json'];
 const CDN_ASSETS = [
   'https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js',
   'https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css',
-  'https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&display=swap',
+  'https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,600;0,700;1,600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap',
   'https://cdn.tailwindcss.com',
   'https://img.icons8.com/color/512/golf-ball.png',
   'https://img.icons8.com/color/192/golf-ball.png'
@@ -43,6 +43,18 @@ self.addEventListener('activate', (e) => {
 
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET') return;
+
+  const reqUrl = e.request.url;
+  const isSameOrigin = reqUrl.startsWith(self.location.origin);
+  const isStaticCdn =
+    reqUrl.includes('unpkg.com') ||
+    reqUrl.includes('fonts.googleapis.com') ||
+    reqUrl.includes('fonts.gstatic.com') ||
+    reqUrl.includes('cdn.tailwindcss.com') ||
+    reqUrl.includes('img.icons8.com');
+
+  // Never intercept external API or tile fetches (Fitness Tracker, Supabase, Overpass, Gemini, Esri/Google tiles)
+  if (!isSameOrigin && !isStaticCdn) return;
 
   const isHtmlNav =
     e.request.mode === 'navigate' ||
