@@ -1,4 +1,4 @@
-const CACHE_NAME = 'caddyshot-v18';
+const CACHE_NAME = 'caddyshot-v19';
 const ASSETS = [
   './',
   './index.html',
