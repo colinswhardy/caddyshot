@@ -1011,11 +1011,21 @@
 
     <!-- JavaScript Application Logic -->
     <script>
-        // PWA Service Worker Registration
+        // PWA Service Worker Registration (with auto-reload when a new version activates)
         if ('serviceWorker' in navigator) {
+            let swRefreshing = false;
+            navigator.serviceWorker.addEventListener('controllerchange', () => {
+                if (!swRefreshing) {
+                    swRefreshing = true;
+                    window.location.reload();
+                }
+            });
             window.addEventListener('load', () => {
-                navigator.serviceWorker.register('./sw.js')
-                    .then(reg => console.log('Service Worker registered successfully:', reg.scope))
+                navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' })
+                    .then(reg => {
+                        console.log('Service Worker registered successfully:', reg.scope);
+                        reg.update();
+                    })
                     .catch(err => console.log('Service Worker registration failed:', err));
             });
         }

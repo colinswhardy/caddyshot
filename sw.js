@@ -1,8 +1,6 @@
-const CACHE_NAME = 'caddyshot-v19';
-const ASSETS = [
-  './',
-  './index.html',
-  './manifest.json',
+const CACHE_NAME = 'caddyshot-v20';
+const LOCAL_HTML = ['./', './index.html', './manifest.json'];
+const CDN_ASSETS = [
   'https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js',
   'https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css',
   'https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&display=swap',
@@ -13,8 +11,16 @@ const ASSETS = [
 
 self.addEventListener('install', (e) => {
   e.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(ASSETS);
+    caches.open(CACHE_NAME).then(async (cache) => {
+      // Bypass browser HTTP disk cache for local app shell files so updates are never stale
+      await Promise.all(
+        LOCAL_HTML.map((url) =>
+          fetch(url, { cache: 'reload' }).then((res) => {
+            if (res && res.ok) return cache.put(url, res);
+          })
+        )
+      );
+      await cache.addAll(CDN_ASSETS);
     }).catch(err => console.warn("SW install cache warning:", err))
   );
   self.skipWaiting();
@@ -37,7 +43,40 @@ self.addEventListener('activate', (e) => {
 
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET') return;
-  
+
+  const isHtmlNav =
+    e.request.mode === 'navigate' ||
+    e.request.destination === 'document' ||
+    e.request.url.endsWith('/caddyshot/') ||
+    e.request.url.endsWith('/index.html');
+
+  if (isHtmlNav) {
+    // Network-First for HTML shell so phone always gets latest deploy, with full offline fallback
+    e.respondWith(
+      fetch(e.request, { cache: 'no-cache' })
+        .then((response) => {
+          if (response && response.status === 200) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => {
+              cache.put(e.request, copy);
+              cache.put('./', response.clone());
+            });
+          }
+          return response;
+        })
+        .catch(async () => {
+          return (
+            (await caches.match(e.request)) ||
+            (await caches.match('./')) ||
+            (await caches.match('./index.html')) ||
+            new Response('Offline – please reconnect.', { status: 503, headers: { 'Content-Type': 'text/plain' } })
+          );
+        })
+    );
+    return;
+  }
+
+  // Cache-First for static assets & map scripts
   e.respondWith(
     caches.match(e.request).then((cachedResponse) => {
       if (cachedResponse) {
@@ -53,9 +92,6 @@ self.addEventListener('fetch', (e) => {
         return response;
       });
     }).catch(() => {
-      // Offline fallback: return a minimal 503 response so respondWith is
-      // fulfilled rather than rejected (a rejected promise produces a hard
-      // network error visible to the user instead of a graceful failure).
       return new Response('Offline – please reconnect.', {
         status: 503,
         headers: { 'Content-Type': 'text/plain' }
