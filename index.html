@@ -1252,8 +1252,8 @@
                         ]
                     },
                     center: [targetGreen.lon, targetGreen.lat],
-                    zoom: 16.5,
-                    pitch: 0,
+                    zoom: 16.8,
+                    pitch: 36,
                     bearing: 0,
                     maxPitch: 65,
                     interactive: true
@@ -1884,9 +1884,13 @@
             recalculateDistance(false);
         }
 
-        // Exact Rotated Web-Mercator Hole Camera Solver:
-        // Guarantees Tee Box is ALWAYS at the bottom, Green is ALWAYS at the top,
-        // and the hole corridor fills ~85-87% of the usable screen height.
+        // Exact 3D Perspective Rotated Web-Mercator Hole Camera Solver (36° Default Tilt):
+        // Uses MapLibre's exact perspective matrix geometry so a 36° forward tilt foreshortens
+        // the hole corridor vertically—zooming in ~27% closer overall (~49% larger at the tee
+        // and ~25% larger in the fairway landing zone)—while STILL pinning Tee Box at the
+        // bottom, Green at the top, and filling ~87% of the usable screen height.
+        const DEFAULT_HOLE_PITCH_DEG = 36;
+
         function frameHoleTeeBottomGreenTop(teeLat, teeLon, greenLat, greenLon, pivotPt) {
             if (!map) return;
             try {
@@ -1929,10 +1933,12 @@
                 const mercPerYard = m0.meterInMercatorCoordinateUnits() / 1.09361;
 
                 let minR = Infinity, maxR = -Infinity, minU = Infinity, maxU = -Infinity;
+                const rotatedPts = [];
                 keyPoints.forEach(pt => {
                     const m = maplibregl.MercatorCoordinate.fromLngLat([pt.lon, pt.lat]);
                     const r = m.x * rightX + m.y * rightY;
                     const u = m.x * upX + m.y * upY;
+                    rotatedPts.push({ r, u });
                     if (r < minR) minR = r;
                     if (r > maxR) maxR = r;
                     if (u < minU) minU = u;
@@ -1943,18 +1949,55 @@
                 const availH = Math.max(220, H - pad.top - pad.bottom);
                 const availW = Math.max(180, W - pad.left - pad.right);
 
-                const rawSpanU = Math.max(maxU - minU, 68 * mercPerYard);
-                const rawSpanR = Math.max(maxR - minR, 54 * mercPerYard);
-                // 1.15x vertical envelope -> hole spans ~87% of usable vertical screen!
-                const spanU = rawSpanU * 1.15;
-                const spanR = rawSpanR * 1.18;
+                // MapLibre GL JS perspective camera distance D = 0.5 / tan(fov / 2) * H
+                const fovRad = (map.transform && typeof map.transform._fov === 'number' && map.transform._fov > 0.1)
+                    ? map.transform._fov
+                    : 0.6435011087932844;
+                const D = (0.5 / Math.tan(fovRad / 2)) * H;
+                const pRad = DEFAULT_HOLE_PITCH_DEG * Math.PI / 180;
+                const cosP = Math.cos(pRad);
+                const sinP = Math.sin(pRad);
+                const tanP = Math.tan(pRad);
 
-                const zoomU = Math.log2(availH / (512 * spanU));
-                const zoomR = Math.log2(availW / (512 * spanR));
-                const targetZoom = Math.min(20.1, Math.max(14.5, Math.min(zoomU, zoomR)));
+                const midRawU = (minU + maxU) / 2;
+                const effSpanU = Math.max(maxU - minU, 68 * mercPerYard);
+                const effMinU = midRawU - effSpanU / 2;
+
+                // Target 87.0% vertical screen fill (halfH = availH / 2 / 1.15) & 85% horizontal safety envelope
+                const halfH = (availH / 2) / 1.15;
+                const halfW = (availW / 2) / 1.16;
+
+                // Closed-form perspective worldSize S_U (= 512 * 2^zoom) that places Tee at +halfH (bottom) & Green at -halfH (top)
+                let targetWorldSize = (2 * D * D * halfH * cosP) /
+                    (effSpanU * (D * D * cosP * cosP - halfH * halfH * sinP * sinP));
 
                 const cR = (minR + maxR) / 2;
-                const cU = (minU + maxU) / 2;
+                const prelimCU = effMinU + effSpanU * (0.5 - (halfH * tanP) / (2 * D));
+
+                // Ensure minimum 52-yard lateral corridor near the tilted Tee Box + all dogleg/green vertices fit inside halfW
+                const widthCheckPts = [
+                    ...rotatedPts,
+                    { r: cR - 26 * mercPerYard, u: effMinU },
+                    { r: cR + 26 * mercPerYard, u: effMinU }
+                ];
+                widthCheckPts.forEach(pt => {
+                    const dr = Math.abs(pt.r - cR);
+                    const du = pt.u - prelimCU;
+                    const denom = D * dr - halfW * du * sinP;
+                    if (denom > 1e-12) {
+                        const maxSForPt = (D * halfW) / denom;
+                        if (maxSForPt < targetWorldSize) targetWorldSize = maxSForPt;
+                    }
+                });
+
+                const targetZoom = Math.min(20.4, Math.max(14.5, Math.log2(targetWorldSize / 512)));
+                const clampedWorldSize = 512 * Math.pow(2, targetZoom);
+
+                // Re-balance perspective look-at center cU for the exact final zoom so Tee & Green stay symmetrically framed
+                const K = clampedWorldSize * effSpanU;
+                const hActual = (K * D * cosP) / (D + Math.sqrt(D * D + K * K * sinP * sinP));
+                const cU = effMinU + effSpanU * (0.5 - (hActual * tanP) / (2 * D));
+
                 const cx = cR * rightX + cU * upX;
                 const cy = cR * rightY + cU * upY;
                 const centerLngLat = (new maplibregl.MercatorCoordinate(cx, cy, 0)).toLngLat();
@@ -1963,9 +2006,9 @@
                     center: [centerLngLat.lng, centerLngLat.lat],
                     zoom: targetZoom,
                     bearing: holeBearing,
-                    pitch: 0,
+                    pitch: DEFAULT_HOLE_PITCH_DEG,
                     padding: pad,
-                    duration: 500,
+                    duration: 520,
                     essential: true
                 });
             } catch (camErr) {
