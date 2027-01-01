@@ -4163,20 +4163,15 @@
                     const sgVal = expStart - expEnd - 1;
 
                     let category = 'app';
-                    if (startLie === 'Tee') {
-                        if (holePar === 3) {
-                            category = 'app';
-                        } else {
-                            category = 'ott';
-                        }
-                    } else if (startLie === 'Green') {
-                        category = 'putt';
+                    const classifyLieCat = (lieName, distVal) => {
+                        if (lieName === 'Tee') return holePar === 3 ? 'app' : 'ott';
+                        if (lieName === 'Green') return 'putt';
+                        return distVal <= 50 ? 'arg' : 'app';
+                    };
+                    if ((startLie === 'Penalty' || s.club === 'Penalty') && i > 0) {
+                        category = classifyLieCat(holeShots[i - 1].lie, remainingDistances[i - 1]);
                     } else {
-                        if (startDist <= 50) {
-                            category = 'arg';
-                        } else {
-                            category = 'app';
-                        }
+                        category = classifyLieCat(startLie, startDist);
                     }
 
                     roundSg.total += sgVal;
@@ -6289,7 +6284,11 @@
                             },
                             penalty_strokes_after: {
                                 type: 'integer',
-                                description: 'Penalty strokes incurred on this shot (0 normally, 1 for water/drop/unplayable, 2 for stroke-and-distance if not re-hitting separately).'
+                                description: 'Penalty strokes incurred on this shot (0 normally, 1 for OB/re-tee, water/creek/hazard drop, or unplayable, 2 only if local-rule 2-stroke fairway OB drop).'
+                            },
+                            narrated_start_yards: {
+                                type: 'integer',
+                                description: 'Optional yardage to green explicitly stated by golfer for where THIS shot was played/dropped from (e.g. "dropped at 50 yards" -> 50), else 0.'
                             }
                         },
                         required: ['club', 'start_lie', 'end_lie', 'aim_target', 'lateral_tendency', 'explicit_lie_callout']
@@ -6319,8 +6318,9 @@
                 '1. Assume the golfer aimed at "Fairway Center" on tee/layup shots (Par 4/5) and "Green Center" on approach shots (and Par 3 tee shots) UNLESS they explicitly say they aimed elsewhere.',
                 '2. Assume tee/layup shots came to rest in the middle of the "Fairway" (lateral_tendency="Center"), and the final approach/chip before putting came to rest in the middle of the "Green" (lateral_tendency="Center"), UNLESS the golfer explicitly calls out Rough, Fringe, Sand/Bunker, Penalty/Water/OB, or Left/Right/Short/Long.',
                 '3. When the golfer calls out an edge lie (such as Fringe, Rough, Fairway edge, or Sand), set explicit_lie_callout=true so their voice overrides GPS error.',
-                '4. Chain lies logically: Shot 1 start_lie is "Tee"; Shot K start_lie must match Shot K-1 end_lie (unless a penalty drop moved it).',
-                '5. Distinguish "from / out of <lie>" vs "to / into <lie>": e.g. "chip from the fringe using my 56°" or "8 iron from the right rough" means THAT shot\'s start_lie (and the previous shot\'s end_lie) is "Fringe" or "Rough" with explicit_lie_callout=true, while if it is the last shot before putting its end_lie is "Green".'
+                '4. Chain lies logically: Shot 1 start_lie is "Tee"; Shot K start_lie must match Shot K-1 end_lie (unless a penalty drop or re-tee moved it).',
+                '5. Distinguish "from / out of <lie>" vs "to / into <lie>": e.g. "chip from the fringe using my 56°" or "8 iron from the right rough" means THAT shot\'s start_lie (and the previous shot\'s end_lie) is "Fringe" or "Rough" with explicit_lie_callout=true, while if it is the last shot before putting its end_lie is "Green".',
+                '6. PENALTIES, RE-TEES & HAZARDS: If a shot goes OB / out of bounds / lost ball and the golfer re-tees (e.g. "Driver OB right, re-teed with 5 wood"), set end_lie="Penalty" and penalty_strokes_after=1 on the Driver, and start_lie="Tee" on the 5 wood. If a shot goes into water/creek/pond/hazard/unplayable and they take a drop (e.g. "7 iron into creek, dropped 50 yards short right, hit 56° to 5 feet, sunk the putt"), set end_lie="Penalty" and penalty_strokes_after=1 on the 7 iron, start_lie="Rough" and narrated_start_yards=50 on the 56°, putts=1 ("sunk the putt" = 1 putt), and first_putt_feet=5.'
             ].join('\n');
 
             const inputBlocks = [];
@@ -6381,14 +6381,21 @@
             if (!raw) return [];
             const lower = raw.toLowerCase();
 
-            // Detect putt count
+            // Detect putt count (including natural singular "sunk the putt" / "made the putt" / "drained the putt")
             let putts = 2;
-            if (/\b(chip[- ]?in|holed out|no putts|0 putts|zero putts)\b/.test(lower)) putts = 0;
-            else if (/\b(one[- ]?putt|1[- ]?putt|tap[- ]?in putt|single putt)\b/.test(lower)) putts = 1;
-            else if (/\b(two[- ]?putt|2[- ]?putt|2 putts|two putts)\b/.test(lower)) putts = 2;
-            else if (/\b(three[- ]?putt|3[- ]?putt|3 putts|three putts)\b/.test(lower)) putts = 3;
-            else if (/\b(four[- ]?putt|4[- ]?putt)\b/.test(lower)) putts = 4;
+            if (/\b(chip[- ]?in|chipped\s+in|holed\s+out|jarred\s+it|no\s+putts|0\s+putts|zero\s+putts)\b/.test(lower)) putts = 0;
+            else if (/\b(three[- ]?putts?|3[- ]?putts?)\b/.test(lower)) putts = 3;
+            else if (/\b(four[- ]?putts?|4[- ]?putts?)\b/.test(lower)) putts = 4;
+            else if (/\b(two[- ]?putts?|2[- ]?putts?)\b/.test(lower)) putts = 2;
+            else if (/\b(one[- ]?putt|1[- ]?putt|tap[- ]?in|single\s+putt|(?:sunk|sank|made|drained|holed|buried|rolled\s+in)\s+(?:the|that|my|a)\s+(?:[\w-]+\s+)?putt)\b/.test(lower)) putts = 1;
 
+            // Extract first-putt length in feet if mentioned (e.g. "to 5 feet", "stiff to 6 ft", "12 foot putt")
+            let firstPuttFeet = 0;
+            const feetM = lower.match(/\b(?:to|within|inside|stiff\s+to|left\s+it|from|made\s+a?)\s*(\d{1,2})\s*(?:feet|foot|ft|footer)\b/) ||
+                          lower.match(/\b(\d{1,2})[- ]?(?:foot|ft|footer)\s*putt\b/);
+            if (feetM) firstPuttFeet = parseInt(feetM[1], 10) || 0;
+
+            const NO_UNIT_AFTER = '(?!\\s*(?:yards?|yds?|feet|ft|foot|footer|meters?|m|%|percent|short|long|left|right)\\b)';
             const clubPatterns = [
                 { rx: /\b(driver|1[- ]?wood|big stick)\b/gi, club: 'Driver' },
                 { rx: /\b(3[- ]?wood|three wood|3w)\b/gi, club: '3W' },
@@ -6404,15 +6411,15 @@
                 { rx: /\b(8[- ]?iron|eight iron|8i)\b/gi, club: '8i' },
                 { rx: /\b(9[- ]?iron|nine iron|9i)\b/gi, club: '9i' },
                 { rx: /\b(pitching wedge|pw)\b/gi, club: 'PW' },
-                { rx: /\b(gap wedge|approach wedge|50[- ]?degree|50)\b/gi, club: '50°' },
-                { rx: /\b(52[- ]?degree|52)\b/gi, club: '52°' },
-                { rx: /\b(54[- ]?degree|54)\b/gi, club: '54°' },
-                { rx: /\b(sand wedge|56[- ]?degree|56|sw)\b/gi, club: '56°' },
-                { rx: /\b(58[- ]?degree|58)\b/gi, club: '58°' },
-                { rx: /\b(lob wedge|60[- ]?degree|60|lw)\b/gi, club: '60°' }
+                { rx: new RegExp(`\\b(gap wedge|approach wedge|50[- ]?deg(?:ree)?s?|50°|50${NO_UNIT_AFTER})\\b`, 'gi'), club: '50°' },
+                { rx: new RegExp(`\\b(52[- ]?deg(?:ree)?s?|52°|52${NO_UNIT_AFTER})\\b`, 'gi'), club: '52°' },
+                { rx: new RegExp(`\\b(54[- ]?deg(?:ree)?s?|54°|54${NO_UNIT_AFTER})\\b`, 'gi'), club: '54°' },
+                { rx: new RegExp(`\\b(sand wedge|56[- ]?deg(?:ree)?s?|56°|sw|56${NO_UNIT_AFTER})\\b`, 'gi'), club: '56°' },
+                { rx: new RegExp(`\\b(58[- ]?deg(?:ree)?s?|58°|58${NO_UNIT_AFTER})\\b`, 'gi'), club: '58°' },
+                { rx: new RegExp(`\\b(lob wedge|60[- ]?deg(?:ree)?s?|60°|lw|60${NO_UNIT_AFTER})\\b`, 'gi'), club: '60°' }
             ];
 
-            // Split into shot clauses first (handling both "56° chip from fringe" and "chip from the fringe using my 56°")
+            // Split into shot clauses first (handling both "56° chip from fringe" and club-less setup clauses like "took a drop in the drop zone 50 yards short right")
             const findClubMatches = (str) => {
                 const found = [];
                 clubPatterns.forEach(cp => {
@@ -6438,25 +6445,33 @@
                 .filter(Boolean);
 
             const shotClauses = [];
+            let pendingLeadContext = '';
             rawSegments.forEach(seg => {
                 const segHits = findClubMatches(seg);
-                if (segHits.length === 0) return; // e.g. trailing "two putts" segment
+                if (segHits.length === 0) {
+                    if (!/\b(putts?|putted|holed\s+out|sunk|sank|drained)\b/i.test(seg)) {
+                        pendingLeadContext = (pendingLeadContext ? pendingLeadContext + ' ' : '') + seg.toLowerCase();
+                    }
+                    return;
+                }
+                const prefix = pendingLeadContext ? (pendingLeadContext + ' ') : '';
+                pendingLeadContext = '';
                 if (segHits.length === 1) {
-                    shotClauses.push({ club: segHits[0].club, clause: seg.toLowerCase() });
+                    shotClauses.push({ club: segHits[0].club, clause: prefix + seg.toLowerCase() });
                 } else {
-                    // Subdivide comma-less multi-club run while keeping pre-club phrases ("chip from fringe using my 56°") attached
                     let startPos = 0;
                     for (let i = 0; i < segHits.length; i++) {
                         let nextStart = seg.length;
                         if (i < segHits.length - 1) {
                             nextStart = segHits[i + 1].index;
                             const between = seg.slice(segHits[i].end, nextStart);
-                            const actionLead = between.match(/\b(chipped|chip|pitched|pitch|blasted|blast|splashed|hit|punched|punch)\b[\s\S]*$/i);
+                            const actionLead = between.match(/\b(chipped|chip|pitched|pitch|blasted|blast|splashed|hit|punched|punch|re[- ]?teed|dropped)\b[\s\S]*$/i);
                             if (actionLead && /\b(using|with)\s+(?:my\s+|a\s+|the\s+)?$/i.test(between)) {
                                 nextStart = segHits[i].end + actionLead.index;
                             }
                         }
-                        shotClauses.push({ club: segHits[i].club, clause: seg.slice(startPos, nextStart).toLowerCase() });
+                        const piece = (i === 0 ? prefix : '') + seg.slice(startPos, nextStart).toLowerCase();
+                        shotClauses.push({ club: segHits[i].club, clause: piece });
                         startPos = nextStart;
                     }
                 }
@@ -6469,10 +6484,10 @@
 
             const classifyLieToken = (tok) => {
                 if (!tok) return null;
-                if (/fringe|apron|collar|frog hair/.test(tok)) return 'Fringe';
+                if (/out\s+of\s+bounds|\bo\.?b\.?\b|lost\s+ball|water|hazard|creek|pond|lake|river|stream|marsh|ditch|unplayable|penalty/.test(tok)) return 'Penalty';
+                if (/fringe|apron|collar|frog\s+hair/.test(tok)) return 'Fringe';
                 if (/bunker|sand|trap/.test(tok)) return 'Sand';
                 if (/rough|trees|fescue|woods/.test(tok)) return 'Rough';
-                if (/water|hazard|ob|out of bounds|penalty/.test(tok)) return 'Penalty';
                 if (/green/.test(tok)) return 'Green';
                 if (/fairway/.test(tok)) return 'Fairway';
                 return null;
@@ -6486,36 +6501,66 @@
                 return null;
             };
 
-            const LIE_NOUN_RX = '(fringe|apron|collar|frog\\s+hair|greenside\\s+bunker|fairway\\s+bunker|bunker|sand|trap|rough|trees|fescue|woods|water|hazard|out\\s+of\\s+bounds|ob|penalty|green|fairway)';
+            const PENALTY_NOUN_RX = '(out\\s+of\\s+bounds|o\\.?b\\.?|lost\\s+ball|water\\s+hazard|lateral\\s+hazard|hazard|water|creek|pond|lake|river|stream|marsh|ditch|unplayable|penalty)';
+            const LIE_NOUN_RX = `(fringe|apron|collar|frog\\s+hair|greenside\\s+bunker|fairway\\s+bunker|bunker|sand|trap|rough|trees|fescue|woods|${PENALTY_NOUN_RX}|green|fairway)`;
             const SIDE_WORD_RX = '(?:(left|right|short|long|front|back)\\s+)?';
 
             const nonPutt = shotClauses.map((sc, idx) => {
                 const clause = sc.clause;
                 const isLastFull = idx === shotClauses.length - 1;
 
-                // 1. Check for ORIGIN lie phrasing on Shot 2..N: "from the [left] fringe", "out of the bunker", "from the right rough"
                 let originLie = null;
                 let originLateral = null;
+                let isReTee = false;
+                let isAfterDrop = false;
+                let narratedStartYards = 0;
                 let restClause = clause;
-                if (idx > 0) {
+
+                if (idx > 0 && /\b(re[- ]?teed?|reteed?|3\s+off\s+the\s+tee|three\s+off\s+the\s+tee|hitting\s+3\s+from\s+the\s+tee|back\s+on\s+the\s+tee)\b/i.test(clause)) {
+                    isReTee = true;
+                    originLie = 'Tee';
+                    restClause = restClause.replace(/\b(re[- ]?teed?|reteed?|3\s+off\s+the\s+tee|three\s+off\s+the\s+tee|hitting\s+3\s+from\s+the\s+tee|back\s+on\s+the\s+tee)\b/gi, ' ');
+                }
+
+                if (idx > 0 && /\b(drop\s+zone|took\s+a\s+drop|dropped|penalty\s+drop)\b/i.test(restClause)) {
+                    isAfterDrop = true;
+                    originLie = /\bfairway\s+drop\b/i.test(restClause) ? 'Fairway' : 'Rough';
+                    const ydsM = restClause.match(/\b(\d{1,3})\s*(?:yards?|yds?)\b/i);
+                    if (ydsM) narratedStartYards = parseInt(ydsM[1], 10) || 0;
+                    if (/\bright\b/i.test(restClause)) originLateral = 'Right';
+                    else if (/\bleft\b/i.test(restClause)) originLateral = 'Left';
+                    else if (/\bshort\b/i.test(restClause)) originLateral = 'Short';
+                    restClause = restClause
+                        .replace(/[\s\S]*?\b(?:drop\s+zone|took\s+a\s+drop|dropped|penalty\s+drop)\b[^.]*?\bof\s+the\s+green\b/i, ' ')
+                        .replace(/\b(?:in\s+the\s+)?(?:drop\s+zone|took\s+a\s+drop|dropped|penalty\s+drop)\b(?:\s+at\s+\d+\s*(?:yards?|yds?))?/gi, ' ');
+                }
+
+                if (idx > 0 && !originLie) {
                     const fromRx = new RegExp(`\\b(?:from|out\\s+of)\\s+(?:the\\s+|a\\s+)?${SIDE_WORD_RX}${LIE_NOUN_RX}\\b`, 'i');
-                    const fm = clause.match(fromRx);
+                    const fm = restClause.match(fromRx);
                     if (fm) {
                         originLateral = classifySideToken(fm[1]);
                         originLie = classifyLieToken(fm[2]);
-                        restClause = (clause.slice(0, fm.index) + ' ' + clause.slice(fm.index + fm[0].length)).trim();
+                        restClause = (restClause.slice(0, fm.index) + ' ' + restClause.slice(fm.index + fm[0].length)).trim();
                     }
                 }
 
-                // 2. Check for DESTINATION lie phrasing in remaining clause ("to left fringe", "in right rough", "onto green", etc.)
+                const destSearchText = restClause.replace(/\b(?:short|long|left|right|front|back|past|shy|yards?|yds?)(?:\s+(?:left|right|short|long))?\s+of\s+the\s+(?:green|fairway)\b/gi, ' ');
+
                 let endLie = isLastFull ? 'Green' : 'Fairway';
                 let explicitEnd = false;
-                const destM = restClause.match(new RegExp(`\\b${SIDE_WORD_RX}${LIE_NOUN_RX}\\b`, 'i'));
-                if (destM) {
-                    const parsedDest = classifyLieToken(destM[2]);
-                    if (parsedDest) {
-                        endLie = parsedDest;
-                        explicitEnd = true;
+                const penM = destSearchText.match(new RegExp(`\\b${PENALTY_NOUN_RX}\\b`, 'i'));
+                if (penM) {
+                    endLie = 'Penalty';
+                    explicitEnd = true;
+                } else {
+                    const destM = destSearchText.match(new RegExp(`\\b${SIDE_WORD_RX}${LIE_NOUN_RX}\\b`, 'i'));
+                    if (destM) {
+                        const parsedDest = classifyLieToken(destM[2]);
+                        if (parsedDest) {
+                            endLie = parsedDest;
+                            explicitEnd = true;
+                        }
                     }
                 }
 
@@ -6525,26 +6570,32 @@
                 else if (/\bshort\b/.test(restClause)) lateral = 'Short';
                 else if (/\blong\b/.test(restClause)) lateral = 'Long';
 
-                const isApproach = isLastFull || (par === 3 && idx === 0) || endLie === 'Green' || endLie === 'Fringe';
+                const isApproach = isLastFull || (par === 3 && idx === 0) || endLie === 'Green' || endLie === 'Fringe' || narratedStartYards > 0;
                 const aimTarget = isApproach ? 'Green Center' : 'Fairway Center';
+                const twoStrokeLocal = endLie === 'Penalty' && /\b(2[- ]?stroke|two[- ]?stroke)\b/.test(restClause);
 
                 return {
                     club: sc.club,
                     start_lie: idx === 0 ? 'Tee' : (originLie || 'Fairway'),
                     _originLieExplicit: originLie,
                     _originLateral: originLateral,
+                    _isReTee: isReTee,
+                    _isAfterDrop: isAfterDrop,
+                    narrated_start_yards: narratedStartYards,
                     end_lie: endLie,
                     aim_target: aimTarget,
                     lateral_tendency: lateral,
                     explicit_lie_callout: explicitEnd || !!originLie,
-                    penalty_strokes_after: endLie === 'Penalty' ? 1 : 0
+                    penalty_strokes_after: endLie === 'Penalty' ? (twoStrokeLocal ? 2 : 1) : 0
                 };
             });
 
-            // Back-propagate explicit origin lies ("chip from the fringe using my 56°" -> previous shot landed on Fringe!)
-            // and forward-chain start_lie from previous end_lie
             for (let i = 1; i < nonPutt.length; i++) {
-                if (nonPutt[i]._originLieExplicit && !nonPutt[i - 1].explicit_lie_callout) {
+                if ((nonPutt[i]._isReTee || nonPutt[i]._isAfterDrop) && nonPutt[i - 1].end_lie !== 'Penalty') {
+                    nonPutt[i - 1].end_lie = 'Penalty';
+                    nonPutt[i - 1].penalty_strokes_after = Math.max(1, nonPutt[i - 1].penalty_strokes_after || 1);
+                    nonPutt[i - 1].explicit_lie_callout = true;
+                } else if (nonPutt[i]._originLieExplicit && !nonPutt[i - 1].explicit_lie_callout) {
                     nonPutt[i - 1].end_lie = nonPutt[i]._originLieExplicit;
                     nonPutt[i - 1].explicit_lie_callout = true;
                     if (nonPutt[i]._originLateral && nonPutt[i - 1].lateral_tendency === 'Center') {
@@ -6555,7 +6606,7 @@
                 nonPutt[i].start_lie = nonPutt[i]._originLieExplicit || (prevEnd === 'Penalty' ? 'Rough' : prevEnd);
             }
 
-            return convertStructuredResultToShotsList({ non_putt_shots: nonPutt, putts: putts, first_putt_feet: 0 });
+            return convertStructuredResultToShotsList({ non_putt_shots: nonPutt, putts: putts, first_putt_feet: firstPuttFeet });
         }
 
         function convertStructuredResultToShotsList(parsed) {
@@ -6574,15 +6625,20 @@
                     endLie: endLie,
                     aimTarget: aimTarget,
                     lateralTendency: s.lateral_tendency || 'Center',
+                    OriginLateral: s._originLateral || null,
+                    narratedStartYards: parseInt(s.narrated_start_yards || 0, 10) || 0,
                     explicitLie: !!s.explicit_lie_callout
                 });
                 const pens = parseInt(s.penalty_strokes_after || 0, 10);
+                const nextPlayableLie = (i + 1 < nonPutt.length && nonPutt[i + 1].start_lie)
+                    ? nonPutt[i + 1].start_lie
+                    : 'Rough';
                 for (let p = 0; p < pens; p++) {
                     list.push({
                         shot: shotNum++,
                         club: 'Penalty',
                         lie: 'Penalty',
-                        endLie: 'Rough',
+                        endLie: nextPlayableLie,
                         aimTarget: aimTarget,
                         lateralTendency: 'Center',
                         explicitLie: true
@@ -7632,32 +7688,58 @@
                 const fwyCenterLat = h.doglegLat || ((teeLat + greenLat) / 2);
                 const fwyCenterLon = h.doglegLon || ((teeLon + greenLon) / 2);
 
-                // First pass: resolve & geometrically snap every shot's origin GPS coordinate to its narrated play area
-                // (e.g., if watch GPS drifted into a greenside bunker when golfer said "chip from the fringe", or GPS
-                // landed in the fairway when golfer said "from the rough", move the coordinate onto the nearest Fringe/Rough!).
-                // Doing this first ensures BOTH the incoming shot's landing spot/distance AND the outgoing shot's origin/distance
-                // reflect the corrected turf coordinate!
+                // First pass: map ONLY physical ball strikes (ns.club !== 'Penalty') to watch LAP presses
+                // so +1 penalty strokes (where no watch button is pressed!) NEVER shift subsequent watch laps!
+                const holeLenYds = Math.max(80, calculateDistanceYards(teeLat, teeLon, greenLat, greenLon));
+                const synthesizeNarratedDropCoord = (ydsToGreen, sideWord) => {
+                    const fracFromGreen = Math.min(0.95, Math.max(0.05, ydsToGreen / holeLenYds));
+                    let lat = greenLat + (teeLat - greenLat) * fracFromGreen;
+                    let lon = greenLon + (teeLon - greenLon) * fracFromGreen;
+                    if (sideWord === 'Right' || sideWord === 'Left') {
+                        const cosLat = Math.cos(greenLat * Math.PI / 180);
+                        const ydsLat = 111132.92 * 1.09361;
+                        const ydsLon = 111319.49 * cosLat * 1.09361;
+                        const dx = (greenLon - teeLon) * ydsLon;
+                        const dy = (greenLat - teeLat) * ydsLat;
+                        const L = Math.hypot(dx, dy) || 1;
+                        const sign = sideWord === 'Right' ? 1 : -1;
+                        lon += (sign * 14 * (dy / L)) / ydsLon;
+                        lat += (sign * 14 * (-dx / L)) / ydsLat;
+                    }
+                    return { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)), timeMs: Date.now() };
+                };
+
+                let strikeCursor = 0;
                 const resolvedStarts = narratedList.map((ns, idx) => {
-                    const rawPt = holeStrikes[idx] || (idx === 0
+                    if (ns.club === 'Penalty') {
+                        return { isPenaltyRow: true, snapped: false, rawLie: null, movedYds: 0 };
+                    }
+                    const watchStrike = holeStrikes[strikeCursor++];
+                    const fallbackPt = (ns.lie === 'Tee' || idx === 0)
                         ? { lat: teeLat, lon: teeLon, timeMs: Date.now() }
-                        : { lat: greenLat, lon: greenLon, timeMs: Date.now() });
-                    if (!holeStrikes[idx]) {
-                        return { lat: rawPt.lat, lon: rawPt.lon, timeMs: rawPt.timeMs, snapped: false, rawLie: null, movedYds: 0 };
+                        : (ns.narratedStartYards > 0
+                            ? synthesizeNarratedDropCoord(ns.narratedStartYards, ns.OriginLateral || ns.lateralTendency)
+                            : { lat: greenLat, lon: greenLon, timeMs: Date.now() });
+                    const rawPt = watchStrike || fallbackPt;
+                    if (!watchStrike && !(ns.narratedStartYards > 0)) {
+                        return { lat: rawPt.lat, lon: rawPt.lon, hasWatchStrike: false, timeMs: rawPt.timeMs, snapped: false, rawLie: null, movedYds: 0 };
                     }
                     const prevLateral = idx > 0 ? (narratedList[idx - 1].lateralTendency || 'Center') : 'Center';
+                    const lateralHint = ns.OriginLateral || (prevLateral !== 'Center' ? prevLateral : (ns.lateralTendency || 'Center'));
                     const snapRes = snapGpsPointToNarratedTurf(rawPt.lat, rawPt.lon, ns.lie, {
                         holeNum: hNum,
                         teeLat,
                         teeLon,
                         greenLat,
                         greenLon,
-                        lateralHint: prevLateral !== 'Center' ? prevLateral : (ns.lateralTendency || 'Center')
+                        lateralHint
                     });
                     return {
                         lat: snapRes.lat,
                         lon: snapRes.lon,
                         rawLat: rawPt.lat,
                         rawLon: rawPt.lon,
+                        hasWatchStrike: !!watchStrike,
                         timeMs: rawPt.timeMs,
                         snapped: snapRes.snapped,
                         rawLie: snapRes.rawLie,
@@ -7665,14 +7747,28 @@
                     };
                 });
 
+                for (let idx = resolvedStarts.length - 1; idx >= 0; idx--) {
+                    if (resolvedStarts[idx].isPenaltyRow) {
+                        const nextReal = resolvedStarts.slice(idx + 1).find(r => !r.isPenaltyRow) || { lat: greenLat, lon: greenLon, timeMs: Date.now() };
+                        resolvedStarts[idx].lat = nextReal.lat;
+                        resolvedStarts[idx].lon = nextReal.lon;
+                        resolvedStarts[idx].timeMs = nextReal.timeMs;
+                    }
+                }
+
                 narratedList.forEach((ns, idx) => {
                     const startPt = resolvedStarts[idx];
-                    let endPt = (idx + 1 < resolvedStarts.length && holeStrikes[idx + 1])
-                        ? resolvedStarts[idx + 1]
-                        : null;
+                    let nextPhysIdx = idx + 1;
+                    while (nextPhysIdx < narratedList.length && narratedList[nextPhysIdx].club === 'Penalty') {
+                        nextPhysIdx++;
+                    }
+                    const hasNextPhys = nextPhysIdx < resolvedStarts.length &&
+                        (resolvedStarts[nextPhysIdx].hasWatchStrike || narratedList[nextPhysIdx].narratedStartYards > 0 || narratedList[nextPhysIdx].lie === 'Tee');
+                    let endPt = hasNextPhys ? resolvedStarts[nextPhysIdx] : null;
 
-                    // If golfer didn't click Lap on putts, anchor approach end coordinate to Green Center (or nearest Fringe/Bunker/Rough if missed green!)
-                    if (!endPt && ns.club !== 'Putter' && ns.club !== 'Penalty') {
+                    const endedInPenalty = ns.endLie === 'Penalty';
+
+                    if (!endPt && ns.club !== 'Putter' && ns.club !== 'Penalty' && !endedInPenalty) {
                         if (ns.endLie && ns.endLie !== 'Green') {
                             const landSnap = snapGpsPointToNarratedTurf(greenLat, greenLon, ns.endLie, {
                                 holeNum: hNum, teeLat, teeLon, greenLat, greenLon, lateralHint: ns.lateralTendency || 'Center'
@@ -7686,11 +7782,12 @@
                     let distYds = 0;
                     let lateralOffsetYds = 0;
                     if (ns.club === 'Putter') {
-                        distYds = endPt
+                        distYds = (endPt && resolvedStarts[idx].hasWatchStrike && nextPhysIdx < resolvedStarts.length && resolvedStarts[nextPhysIdx].hasWatchStrike)
                             ? Math.max(1, calculateDistanceYards(startPt.lat, startPt.lon, endPt.lat, endPt.lon))
                             : Math.max(1, Math.round((ns.firstPuttFeet || 6) / 3));
-                    } else if (ns.club === 'Penalty') {
+                    } else if (ns.club === 'Penalty' || endedInPenalty) {
                         distYds = 0;
+                        lateralOffsetYds = ns.lateralTendency === 'Right' ? 25 : (ns.lateralTendency === 'Left' ? -25 : 0);
                     } else if (endPt) {
                         distYds = calculateDistanceYards(startPt.lat, startPt.lon, endPt.lat, endPt.lon);
                         const aimLat = (ns.aimTarget || '').includes('Green') ? greenLat : fwyCenterLat;
@@ -7706,11 +7803,12 @@
                         hole: hNum,
                         shot: idx + 1,
                         club: ns.club,
-                        lie: ns.lie, // Voice-locked lie + polygon-snapped coordinate overrides GPS border error!
+                        lie: ns.lie,
                         endLie: ns.endLie || 'Green',
                         aimTarget: ns.aimTarget || 'Fairway Center',
                         lateralOffsetYds: lateralOffsetYds,
                         distance: distYds,
+                        excludeFromClubStats: endedInPenalty || ns.club === 'Penalty',
                         isOverride: false,
                         greenLat: greenLat,
                         greenLon: greenLon,
@@ -7747,23 +7845,30 @@
             `;
 
             previewFusedShots.forEach(s => {
-                const missTxt = (s.club !== 'Putter' && s.club !== 'Penalty')
+                const isPenStroke = s.club === 'Penalty';
+                const endedPen = s.endLie === 'Penalty';
+                const missTxt = (!isPenStroke && !endedPen && s.club !== 'Putter')
                     ? (s.lateralOffsetYds === 0 ? 'Center' : (s.lateralOffsetYds < 0 ? `${Math.abs(s.lateralOffsetYds)}y L` : `${s.lateralOffsetYds}y R`))
                     : '';
                 const snapPill = s.gpsSnappedFrom
                     ? `<span class="text-[8px] px-1.5 py-0.5 rounded bg-amber-400/15 border border-amber-400/35 text-amber-300 font-bold" title="Moved ${s.gpsSnapYards}y from GPS ${escapeHtml(s.gpsSnappedFrom)} onto nearest ${escapeHtml(s.lie)}">GPS ${escapeHtml(s.gpsSnappedFrom)}➔${escapeHtml(s.lie)} (${s.gpsSnapYards}y)</span>`
                     : '';
+                const distBadge = isPenStroke
+                    ? `<span class="font-extrabold text-rose-400">+1 Pen</span>`
+                    : (endedPen
+                        ? `<span class="font-bold text-rose-300 text-[9px]" title="Excluded from club distance stats">Hazard/OB</span>`
+                        : `<span class="font-black text-emerald-400">${s.distance}y</span>`);
                 html += `
-                    <div class="bg-slate-950/70 border border-slate-800/80 rounded-lg px-2.5 py-1.5 flex items-center justify-between text-[10px] gap-1">
+                    <div class="bg-slate-950/70 border ${isPenStroke || endedPen ? 'border-rose-500/30' : 'border-slate-800/80'} rounded-lg px-2.5 py-1.5 flex items-center justify-between text-[10px] gap-1">
                         <div class="flex items-center gap-1.5 flex-wrap min-w-0">
-                            <span class="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 font-black text-emerald-400 text-[9px]">H${s.hole}•S${s.shot}</span>
-                            <span class="font-extrabold text-white">${escapeHtml(s.club)}</span>
+                            <span class="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 font-black ${isPenStroke ? 'text-rose-400' : 'text-emerald-400'} text-[9px]">H${s.hole}•S${s.shot}</span>
+                            <span class="font-extrabold ${isPenStroke ? 'text-rose-300' : 'text-white'}">${escapeHtml(s.club)}</span>
                             <span class="text-slate-400 font-semibold">${escapeHtml(s.lie)} → ${escapeHtml(s.endLie)}</span>
                             ${snapPill}
                         </div>
                         <div class="flex items-center gap-2 flex-shrink-0">
                             ${missTxt ? `<span class="text-[8.5px] text-slate-400 font-bold">${missTxt}</span>` : ''}
-                            <span class="font-black text-emerald-400">${s.distance}y</span>
+                            ${distBadge}
                         </div>
                     </div>
                 `;
@@ -7919,7 +8024,7 @@
             savedRounds.forEach(r => {
                 (r.shots || []).forEach(s => {
                     const club = s.club || (s.lie === 'Green' ? 'Putter' : null);
-                    if (!club || club === 'Putter' || club === 'Penalty' || !s.distance || s.distance <= 5) return;
+                    if (!club || club === 'Putter' || club === 'Penalty' || s.endLie === 'Penalty' || s.excludeFromClubStats || !s.distance || s.distance <= 5) return;
                     if (!byClub[club]) byClub[club] = { all: [], fwyTee: [], rough: [], laterals: [] };
                     byClub[club].all.push(s.distance);
                     if (s.lie === 'Rough') byClub[club].rough.push(s.distance);
