@@ -1,4 +1,4 @@
-const CACHE_NAME = 'caddyshot-v24';
+const CACHE_NAME = 'caddyshot-v25';
 const LOCAL_HTML = ['./', './index.html', './manifest.json'];
 const CDN_ASSETS = [
   'https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js',

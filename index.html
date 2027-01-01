@@ -4509,13 +4509,16 @@
                 const missBadge = (typeof s.lateralOffsetYds === 'number' && s.lie !== 'Green')
                     ? `<span class="text-[8px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 ${Math.abs(s.lateralOffsetYds) <= 8 ? 'text-emerald-400' : 'text-amber-300'} font-bold">${s.lateralOffsetYds === 0 ? 'Center' : (s.lateralOffsetYds < 0 ? `${Math.abs(s.lateralOffsetYds)}y L` : `${s.lateralOffsetYds}y R`)}</span>`
                     : '';
+                const snapBadge = s.gpsSnappedFrom
+                    ? `<span class="text-[8px] px-1.5 py-0.5 rounded bg-amber-400/15 border border-amber-400/35 text-amber-300 font-bold">GPS ${escapeHtml(s.gpsSnappedFrom)}➔${escapeHtml(s.lie)} (${s.gpsSnapYards || 0}y)</span>`
+                    : '';
                 return `
                     <div class="p-3 bg-slate-950/45 rounded-xl border border-slate-800/80 flex flex-col gap-2.5 hover:bg-slate-850/40 transition-all">
                         <div class="flex items-center justify-between text-xs">
                             <span class="font-extrabold uppercase text-[10px] text-emerald-400 tracking-wider flex items-center gap-1.5 flex-wrap">
                                 <span class="bg-slate-900 border border-slate-800 w-5 h-5 rounded-full flex items-center justify-center text-white text-[9px] font-black">${s.shot}</span>
                                 Shot ${s.shot} • <span class="text-white">${escapeHtml(curClub)}</span>
-                                ${aimBadge} ${missBadge}
+                                ${aimBadge} ${missBadge} ${snapBadge}
                             </span>
                             <button onclick="deleteShotFromReviewedRound(${s.id})" class="text-slate-600 hover:text-rose-400 p-1 rounded hover:bg-rose-950/20 transition-colors">
                                 <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-16v1a3 3 0 003 3h10M9 3h6m2 5V4a1 1 0 00-1-1H7a1 1 0 00-1 1v4"/></svg>
@@ -6316,7 +6319,8 @@
                 '1. Assume the golfer aimed at "Fairway Center" on tee/layup shots (Par 4/5) and "Green Center" on approach shots (and Par 3 tee shots) UNLESS they explicitly say they aimed elsewhere.',
                 '2. Assume tee/layup shots came to rest in the middle of the "Fairway" (lateral_tendency="Center"), and the final approach/chip before putting came to rest in the middle of the "Green" (lateral_tendency="Center"), UNLESS the golfer explicitly calls out Rough, Fringe, Sand/Bunker, Penalty/Water/OB, or Left/Right/Short/Long.',
                 '3. When the golfer calls out an edge lie (such as Fringe, Rough, Fairway edge, or Sand), set explicit_lie_callout=true so their voice overrides GPS error.',
-                '4. Chain lies logically: Shot 1 start_lie is "Tee"; Shot K start_lie must match Shot K-1 end_lie (unless a penalty drop moved it).'
+                '4. Chain lies logically: Shot 1 start_lie is "Tee"; Shot K start_lie must match Shot K-1 end_lie (unless a penalty drop moved it).',
+                '5. Distinguish "from / out of <lie>" vs "to / into <lie>": e.g. "chip from the fringe using my 56°" or "8 iron from the right rough" means THAT shot\'s start_lie (and the previous shot\'s end_lie) is "Fringe" or "Rough" with explicit_lie_callout=true, while if it is the last shot before putting its end_lie is "Green".'
             ].join('\n');
 
             const inputBlocks = [];
@@ -6408,69 +6412,147 @@
                 { rx: /\b(lob wedge|60[- ]?degree|60|lw)\b/gi, club: '60°' }
             ];
 
-            // Split into clauses around club mentions
-            const hits = [];
-            clubPatterns.forEach(cp => {
-                let m;
-                const r = new RegExp(cp.rx.source, 'gi');
-                while ((m = r.exec(raw)) !== null) {
-                    hits.push({ index: m.index, club: cp.club });
+            // Split into shot clauses first (handling both "56° chip from fringe" and "chip from the fringe using my 56°")
+            const findClubMatches = (str) => {
+                const found = [];
+                clubPatterns.forEach(cp => {
+                    let m;
+                    const r = new RegExp(cp.rx.source, 'gi');
+                    while ((m = r.exec(str)) !== null) {
+                        found.push({ index: m.index, end: m.index + m[0].length, club: cp.club });
+                    }
+                });
+                found.sort((a, b) => a.index - b.index);
+                const dedup = [];
+                found.forEach(h => {
+                    if (dedup.length === 0 || h.index - dedup[dedup.length - 1].index >= 3) {
+                        dedup.push(h);
+                    }
+                });
+                return dedup;
+            };
+
+            const rawSegments = raw
+                .split(/,|;|\band\s+then\b|\bthen\b|(?<!\d)\.(?!\d)/i)
+                .map(s => s.trim())
+                .filter(Boolean);
+
+            const shotClauses = [];
+            rawSegments.forEach(seg => {
+                const segHits = findClubMatches(seg);
+                if (segHits.length === 0) return; // e.g. trailing "two putts" segment
+                if (segHits.length === 1) {
+                    shotClauses.push({ club: segHits[0].club, clause: seg.toLowerCase() });
+                } else {
+                    // Subdivide comma-less multi-club run while keeping pre-club phrases ("chip from fringe using my 56°") attached
+                    let startPos = 0;
+                    for (let i = 0; i < segHits.length; i++) {
+                        let nextStart = seg.length;
+                        if (i < segHits.length - 1) {
+                            nextStart = segHits[i + 1].index;
+                            const between = seg.slice(segHits[i].end, nextStart);
+                            const actionLead = between.match(/\b(chipped|chip|pitched|pitch|blasted|blast|splashed|hit|punched|punch)\b[\s\S]*$/i);
+                            if (actionLead && /\b(using|with)\s+(?:my\s+|a\s+|the\s+)?$/i.test(between)) {
+                                nextStart = segHits[i].end + actionLead.index;
+                            }
+                        }
+                        shotClauses.push({ club: segHits[i].club, clause: seg.slice(startPos, nextStart).toLowerCase() });
+                        startPos = nextStart;
+                    }
                 }
             });
-            hits.sort((a, b) => a.index - b.index);
 
-            // Deduplicate overlapping matches
-            const cleanHits = [];
-            hits.forEach(h => {
-                if (cleanHits.length === 0 || h.index - cleanHits[cleanHits.length - 1].index >= 3) {
-                    cleanHits.push(h);
-                }
-            });
-
-            if (cleanHits.length === 0) {
-                cleanHits.push({ index: 0, club: par === 3 ? '7i' : 'Driver' });
-                if (par >= 4) cleanHits.push({ index: raw.length, club: '8i' });
+            if (shotClauses.length === 0) {
+                shotClauses.push({ club: par === 3 ? '7i' : 'Driver', clause: lower });
+                if (par >= 4) shotClauses.push({ club: '8i', clause: '' });
             }
 
-            const nonPutt = cleanHits.map((h, idx) => {
-                const nextIdx = idx < cleanHits.length - 1 ? cleanHits[idx + 1].index : raw.length;
-                const clause = raw.slice(h.index, nextIdx).toLowerCase();
-                const isLastFull = idx === cleanHits.length - 1;
+            const classifyLieToken = (tok) => {
+                if (!tok) return null;
+                if (/fringe|apron|collar|frog hair/.test(tok)) return 'Fringe';
+                if (/bunker|sand|trap/.test(tok)) return 'Sand';
+                if (/rough|trees|fescue|woods/.test(tok)) return 'Rough';
+                if (/water|hazard|ob|out of bounds|penalty/.test(tok)) return 'Penalty';
+                if (/green/.test(tok)) return 'Green';
+                if (/fairway/.test(tok)) return 'Fairway';
+                return null;
+            };
+            const classifySideToken = (tok) => {
+                if (!tok) return null;
+                if (/left/.test(tok)) return 'Left';
+                if (/right/.test(tok)) return 'Right';
+                if (/short|front/.test(tok)) return 'Short';
+                if (/long|back/.test(tok)) return 'Long';
+                return null;
+            };
 
-                // Default Rule: Fairway Center for tee/layup, Green Center for final approach
+            const LIE_NOUN_RX = '(fringe|apron|collar|frog\\s+hair|greenside\\s+bunker|fairway\\s+bunker|bunker|sand|trap|rough|trees|fescue|woods|water|hazard|out\\s+of\\s+bounds|ob|penalty|green|fairway)';
+            const SIDE_WORD_RX = '(?:(left|right|short|long|front|back)\\s+)?';
+
+            const nonPutt = shotClauses.map((sc, idx) => {
+                const clause = sc.clause;
+                const isLastFull = idx === shotClauses.length - 1;
+
+                // 1. Check for ORIGIN lie phrasing on Shot 2..N: "from the [left] fringe", "out of the bunker", "from the right rough"
+                let originLie = null;
+                let originLateral = null;
+                let restClause = clause;
+                if (idx > 0) {
+                    const fromRx = new RegExp(`\\b(?:from|out\\s+of)\\s+(?:the\\s+|a\\s+)?${SIDE_WORD_RX}${LIE_NOUN_RX}\\b`, 'i');
+                    const fm = clause.match(fromRx);
+                    if (fm) {
+                        originLateral = classifySideToken(fm[1]);
+                        originLie = classifyLieToken(fm[2]);
+                        restClause = (clause.slice(0, fm.index) + ' ' + clause.slice(fm.index + fm[0].length)).trim();
+                    }
+                }
+
+                // 2. Check for DESTINATION lie phrasing in remaining clause ("to left fringe", "in right rough", "onto green", etc.)
                 let endLie = isLastFull ? 'Green' : 'Fairway';
-                let explicit = false;
-                if (/\b(fringe|apron|collar|frog hair)\b/.test(clause)) { endLie = 'Fringe'; explicit = true; }
-                else if (/\b(bunker|sand|trap)\b/.test(clause)) { endLie = 'Sand'; explicit = true; }
-                else if (/\b(rough|trees|fescue|woods)\b/.test(clause)) { endLie = 'Rough'; explicit = true; }
-                else if (/\b(water|hazard|ob|out of bounds|penalty)\b/.test(clause)) { endLie = 'Penalty'; explicit = true; }
-                else if (/\b(green)\b/.test(clause)) { endLie = 'Green'; explicit = true; }
-                else if (/\b(fairway)\b/.test(clause)) { endLie = 'Fairway'; explicit = true; }
+                let explicitEnd = false;
+                const destM = restClause.match(new RegExp(`\\b${SIDE_WORD_RX}${LIE_NOUN_RX}\\b`, 'i'));
+                if (destM) {
+                    const parsedDest = classifyLieToken(destM[2]);
+                    if (parsedDest) {
+                        endLie = parsedDest;
+                        explicitEnd = true;
+                    }
+                }
 
                 let lateral = 'Center';
-                if (/\bleft\b/.test(clause)) lateral = 'Left';
-                else if (/\bright\b/.test(clause)) lateral = 'Right';
-                else if (/\bshort\b/.test(clause)) lateral = 'Short';
-                else if (/\blong\b/.test(clause)) lateral = 'Long';
+                if (/\bleft\b/.test(restClause)) lateral = 'Left';
+                else if (/\bright\b/.test(restClause)) lateral = 'Right';
+                else if (/\bshort\b/.test(restClause)) lateral = 'Short';
+                else if (/\blong\b/.test(restClause)) lateral = 'Long';
 
                 const isApproach = isLastFull || (par === 3 && idx === 0) || endLie === 'Green' || endLie === 'Fringe';
                 const aimTarget = isApproach ? 'Green Center' : 'Fairway Center';
 
                 return {
-                    club: h.club,
-                    start_lie: idx === 0 ? 'Tee' : 'Fairway',
+                    club: sc.club,
+                    start_lie: idx === 0 ? 'Tee' : (originLie || 'Fairway'),
+                    _originLieExplicit: originLie,
+                    _originLateral: originLateral,
                     end_lie: endLie,
                     aim_target: aimTarget,
                     lateral_tendency: lateral,
-                    explicit_lie_callout: explicit,
+                    explicit_lie_callout: explicitEnd || !!originLie,
                     penalty_strokes_after: endLie === 'Penalty' ? 1 : 0
                 };
             });
 
-            // Chain start_lie from previous end_lie
+            // Back-propagate explicit origin lies ("chip from the fringe using my 56°" -> previous shot landed on Fringe!)
+            // and forward-chain start_lie from previous end_lie
             for (let i = 1; i < nonPutt.length; i++) {
+                if (nonPutt[i]._originLieExplicit && !nonPutt[i - 1].explicit_lie_callout) {
+                    nonPutt[i - 1].end_lie = nonPutt[i]._originLieExplicit;
+                    nonPutt[i - 1].explicit_lie_callout = true;
+                    if (nonPutt[i]._originLateral && nonPutt[i - 1].lateral_tendency === 'Center') {
+                        nonPutt[i - 1].lateral_tendency = nonPutt[i]._originLateral;
+                    }
+                }
                 const prevEnd = nonPutt[i - 1].end_lie;
-                nonPutt[i].start_lie = prevEnd === 'Penalty' ? 'Rough' : prevEnd;
+                nonPutt[i].start_lie = nonPutt[i]._originLieExplicit || (prevEnd === 'Penalty' ? 'Rough' : prevEnd);
             }
 
             return convertStructuredResultToShotsList({ non_putt_shots: nonPutt, putts: putts, first_putt_feet: 0 });
@@ -6824,11 +6906,16 @@
         // 4. POST-ROUND COROS / GARMIN .FIT & .GPX PARSER + VOICE FUSION ENGINE
         // =========================================================================
 
-        function openWatchSyncModal() {
+        async function openWatchSyncModal() {
             const narrations = getActiveNarrationsMap();
             const badge = document.getElementById('fusionVoiceCountBadge');
             if (badge) badge.innerText = `${Object.keys(narrations).length} Holes Narrated`;
             refreshFitnessTrackerAuthUI();
+            if (!activeCourseGeoJSON || !Array.isArray(activeCourseGeoJSON.features) || activeCourseGeoJSON.features.length === 0) {
+                loadOrSyncCoursePolygons(activeCourse).then(() => {
+                    if (loadedWatchData) runWatchAndVoiceFusionPreview();
+                });
+            }
             if (getSavedFitnessAuth()) {
                 fetchCorosRoundsFromFitnessTracker(false);
             }
@@ -7134,6 +7221,369 @@
             return byHole;
         }
 
+        // =========================================================================
+        // VOICE-GUIDED GEODESIC TURF POLYGON SNAPPER:
+        // When watch/phone GPS drifts across a turf boundary (e.g., GPS lands in a
+        // greenside bunker when the golfer narrated "chip from the fringe", or GPS
+        // lands on the fairway when the golfer narrated "from the rough"), snaps the
+        // shot coordinate to the nearest valid point of the narrated play area.
+        // =========================================================================
+        function snapGpsPointToNarratedTurf(rawLat, rawLon, targetLie, holeCtx) {
+            const noSnap = (detected = null) => ({
+                lat: rawLat,
+                lon: rawLon,
+                snapped: false,
+                rawLie: detected,
+                movedYds: 0
+            });
+            if (rawLat == null || rawLon == null || !targetLie || targetLie === 'Penalty') {
+                return noSnap();
+            }
+
+            const feats = (activeCourseGeoJSON && Array.isArray(activeCourseGeoJSON.features))
+                ? activeCourseGeoJSON.features
+                : [];
+            const MAX_SNAP_YDS = 35;
+            const ydsPerLat = 111132.92 * 1.09361;
+            const ydsPerLon = 111319.49 * Math.cos(rawLat * Math.PI / 180) * 1.09361;
+            const toXY = (lon, lat) => [(lon - rawLon) * ydsPerLon, (lat - rawLat) * ydsPerLat];
+            const toLonLat = (x, y) => ({
+                lon: Number((rawLon + x / ydsPerLon).toFixed(6)),
+                lat: Number((rawLat + y / ydsPerLat).toFixed(6))
+            });
+
+            // Gather nearby polygon rings in local XY yard coordinates around (0,0) = raw GPS
+            const fairwayRings = [];
+            const bunkerRings = [];
+            const waterRings = [];
+            const teeRings = [];
+
+            feats.forEach(f => {
+                if (!f.geometry || f.geometry.type !== 'Polygon' || !Array.isArray(f.geometry.coordinates[0])) return;
+                const t = f.properties && f.properties.turf;
+                const cLat = f.properties?.cLat;
+                const cLon = f.properties?.cLon;
+                if (cLat == null || cLon == null) return;
+                const dRaw = calculateDistanceYards(rawLat, rawLon, cLat, cLon);
+                if (t === 'fairway' && dRaw <= 260) fairwayRings.push(f.geometry.coordinates[0].map(c => toXY(c[0], c[1])));
+                else if (t === 'bunker' && dRaw <= 95) bunkerRings.push(f.geometry.coordinates[0].map(c => toXY(c[0], c[1])));
+                else if (t === 'water' && dRaw <= 140) waterRings.push(f.geometry.coordinates[0].map(c => toXY(c[0], c[1])));
+                else if (t === 'tee' && dRaw <= 65) teeRings.push(f.geometry.coordinates[0].map(c => toXY(c[0], c[1])));
+            });
+
+            let greenRing = null;
+            if (holeCtx && holeCtx.greenLat != null && holeCtx.greenLon != null) {
+                const gFeat = findActiveGreenPolygonFeature(holeCtx.greenLat, holeCtx.greenLon);
+                if (gFeat && gFeat.geometry && Array.isArray(gFeat.geometry.coordinates[0])) {
+                    greenRing = gFeat.geometry.coordinates[0].map(c => toXY(c[0], c[1]));
+                } else if (feats.length > 0 && calculateDistanceYards(rawLat, rawLon, holeCtx.greenLat, holeCtx.greenLon) <= 50) {
+                    greenRing = buildGeodesicCircleCoords(holeCtx.greenLat, holeCtx.greenLon, 14, 40).map(c => toXY(c[0], c[1]));
+                }
+            }
+
+            // If this course has zero polygons loaded at all, don't invent movement
+            if (!greenRing && fairwayRings.length === 0 && bunkerRings.length === 0 && teeRings.length === 0) {
+                return noSnap();
+            }
+
+            const inRing = (px, py, ring) => {
+                let inside = false;
+                for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+                    const xi = ring[i][0], yi = ring[i][1];
+                    const xj = ring[j][0], yj = ring[j][1];
+                    const hit = ((yi > py) !== (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) || 1e-12) + xi);
+                    if (hit) inside = !inside;
+                }
+                return inside;
+            };
+            const inAny = (px, py, rings) => rings.some(r => inRing(px, py, r));
+            const ringCentroidXY = (ring) => {
+                let sx = 0, sy = 0, n = Math.max(1, ring.length - 1);
+                for (let i = 0; i < n; i++) { sx += ring[i][0]; sy += ring[i][1]; }
+                return [sx / n, sy / n];
+            };
+
+            // Project (px,py) onto polygon perimeter and return guaranteed-OUTWARD unit normal (outX, outY)
+            const edgeSamplesForRing = (ring) => {
+                const samples = [];
+                for (let i = 0; i < ring.length - 1; i++) {
+                    const ax = ring[i][0], ay = ring[i][1];
+                    const bx = ring[i + 1][0], by = ring[i + 1][1];
+                    const dx = bx - ax, dy = by - ay;
+                    const segLen = Math.hypot(dx, dy);
+                    if (segLen < 1e-5) continue;
+                    // Project (0,0) onto segment AB
+                    const t = Math.max(0, Math.min(1, (-ax * dx - ay * dy) / (segLen * segLen)));
+                    const qx = ax + t * dx;
+                    const qy = ay + t * dy;
+                    let nx = -dy / segLen;
+                    let ny = dx / segLen;
+                    // Winding-invariant outward normal check
+                    const midX = (ax + bx) * 0.5, midY = (ay + by) * 0.5;
+                    if (inRing(midX + 0.08 * nx, midY + 0.08 * ny, ring)) {
+                        nx = -nx;
+                        ny = -ny;
+                    }
+                    samples.push({ x: qx, y: qy, dist: Math.hypot(qx, qy), outX: nx, outY: ny });
+                    // Also include midpoint sample for obstacle-avoidance around adjacent bunkers
+                    samples.push({ x: midX, y: midY, dist: Math.hypot(midX, midY), outX: nx, outY: ny });
+                }
+                samples.sort((a, b) => a.dist - b.dist);
+                return samples;
+            };
+
+            const closestEdge = (ring) => {
+                const s = edgeSamplesForRing(ring);
+                return s.length > 0 ? s[0] : null;
+            };
+
+            // Classify what turf raw GPS (0,0) currently sits on
+            const detectTurfAt = (px, py) => {
+                if (inAny(px, py, bunkerRings)) return 'Sand';
+                if (inAny(px, py, waterRings)) return 'Water';
+                if (greenRing && inRing(px, py, greenRing)) return 'Green';
+                if (greenRing) {
+                    const ge = closestEdge(greenRing);
+                    if (ge && px === 0 && py === 0 && ge.dist <= 2.8) return 'Fringe';
+                }
+                if (inAny(px, py, teeRings)) return 'Tee';
+                if (inAny(px, py, fairwayRings)) return 'Fairway';
+                return 'Rough';
+            };
+
+            const rawDetected = detectTurfAt(0, 0);
+
+            // Hole right-hand unit vector in XY yards (for honoring "left rough" vs "right rough")
+            let holeRightX = 0, holeRightY = 0, teeXY = [0, 0];
+            if (holeCtx && holeCtx.teeLat != null && holeCtx.greenLat != null) {
+                teeXY = toXY(holeCtx.teeLon, holeCtx.teeLat);
+                const grnXY = toXY(holeCtx.greenLon, holeCtx.greenLat);
+                const hx = grnXY[0] - teeXY[0], hy = grnXY[1] - teeXY[1];
+                const hLen = Math.hypot(hx, hy);
+                if (hLen > 1) {
+                    holeRightX = hy / hLen;
+                    holeRightY = -hx / hLen;
+                }
+            }
+
+            const commitCandidate = (cx, cy) => {
+                const moved = Math.hypot(cx, cy);
+                if (moved < 0.35 || moved > MAX_SNAP_YDS) return noSnap(rawDetected);
+                const ll = toLonLat(cx, cy);
+                return {
+                    lat: ll.lat,
+                    lon: ll.lon,
+                    snapped: true,
+                    rawLie: rawDetected,
+                    movedYds: Math.max(1, Math.round(moved))
+                };
+            };
+
+            // CASE 1: FRINGE (~1.3 yd mown collar outside Green, strictly outside Bunkers & Water)
+            if (targetLie === 'Fringe') {
+                if (!greenRing) return noSnap(rawDetected);
+                const gSamples = edgeSamplesForRing(greenRing);
+                if (gSamples.length === 0) return noSnap(rawDetected);
+                const minGreenEdgeDist = gSamples[0].dist;
+                if (!inRing(0, 0, greenRing) && !inAny(0, 0, bunkerRings) && !inAny(0, 0, waterRings) && minGreenEdgeDist >= 0.25 && minGreenEdgeDist <= 3.0) {
+                    return noSnap('Fringe');
+                }
+                let bestCand = null;
+                let bestDist = Infinity;
+                const offsets = [1.3, 0.85, 1.9, 2.4];
+                for (const s of gSamples) {
+                    for (const off of offsets) {
+                        const cx = s.x + off * s.outX;
+                        const cy = s.y + off * s.outY;
+                        const d = Math.hypot(cx, cy);
+                        if (d >= bestDist || d > MAX_SNAP_YDS) continue;
+                        if (!inRing(cx, cy, greenRing) && !inAny(cx, cy, bunkerRings) && !inAny(cx, cy, waterRings)) {
+                            bestDist = d;
+                            bestCand = [cx, cy];
+                        }
+                    }
+                }
+                return bestCand ? commitCandidate(bestCand[0], bestCand[1]) : noSnap(rawDetected);
+            }
+
+            // CASE 2: ROUGH (Strictly outside Fairway, Bunker, Water, Tee, Green, and >=2.6 yds off Green collar)
+            if (targetLie === 'Rough') {
+                const isCleanRough = (px, py) => {
+                    if (inAny(px, py, fairwayRings) || inAny(px, py, bunkerRings) || inAny(px, py, waterRings) || inAny(px, py, teeRings)) return false;
+                    if (greenRing) {
+                        if (inRing(px, py, greenRing)) return false;
+                        // Ensure at least 2.6 yds clear of green vertices/segments so it's rough, not fringe
+                        for (let i = 0; i < greenRing.length - 1; i++) {
+                            const ax = greenRing[i][0], ay = greenRing[i][1];
+                            const bx = greenRing[i + 1][0], by = greenRing[i + 1][1];
+                            const dx = bx - ax, dy = by - ay;
+                            const l2 = dx * dx + dy * dy || 1e-9;
+                            const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2));
+                            if (Math.hypot(ax + t * dx - px, ay + t * dy - py) < 2.6) return false;
+                        }
+                    }
+                    return true;
+                };
+
+                if (isCleanRough(0, 0)) return noSnap('Rough');
+
+                const candidates = [];
+                const sidePref = (holeCtx && (holeCtx.lateralHint === 'Left' || holeCtx.lateralHint === 'Right'))
+                    ? holeCtx.lateralHint
+                    : null;
+
+                // Push outward from whichever non-rough polygon(s) contain or sit right beside (0,0)
+                const pushOutFromRings = (rings, offsets) => {
+                    rings.forEach(ring => {
+                        if (!inRing(0, 0, ring)) return;
+                        const samples = edgeSamplesForRing(ring);
+                        samples.forEach(s => {
+                            offsets.forEach(off => {
+                                candidates.push([s.x + off * s.outX, s.y + off * s.outY]);
+                            });
+                        });
+                    });
+                };
+
+                pushOutFromRings(fairwayRings, [2.2, 3.4, 4.8]);
+                pushOutFromRings(bunkerRings, [2.0, 3.2, 4.5]);
+                pushOutFromRings(waterRings, [2.0, 3.2, 4.5]);
+                pushOutFromRings(teeRings, [2.2, 3.5]);
+                if (greenRing) {
+                    edgeSamplesForRing(greenRing).forEach(s => {
+                        [3.2, 4.4].forEach(off => candidates.push([s.x + off * s.outX, s.y + off * s.outY]));
+                    });
+                }
+
+                let bestCand = null;
+                let bestScore = Infinity;
+                candidates.forEach(([cx, cy]) => {
+                    const d = Math.hypot(cx, cy);
+                    if (d > MAX_SNAP_YDS || !isCleanRough(cx, cy)) return;
+                    let score = d;
+                    // If golfer explicitly specified "left rough" or "right rough", strongly prefer that side of the hole!
+                    if (sidePref && (holeRightX !== 0 || holeRightY !== 0)) {
+                        const signedSide = (cx - teeXY[0]) * holeRightX + (cy - teeXY[1]) * holeRightY;
+                        const matchesSide = (sidePref === 'Right' && signedSide > 2) || (sidePref === 'Left' && signedSide < -2);
+                        if (!matchesSide) score += 22;
+                    }
+                    if (score < bestScore) {
+                        bestScore = score;
+                        bestCand = [cx, cy];
+                    }
+                });
+
+                return bestCand ? commitCandidate(bestCand[0], bestCand[1]) : noSnap(rawDetected);
+            }
+
+            // CASE 3: FAIRWAY (Inside a Fairway polygon and outside Bunkers & Water)
+            if (targetLie === 'Fairway') {
+                if (fairwayRings.length === 0) return noSnap(rawDetected);
+                if (inAny(0, 0, fairwayRings) && !inAny(0, 0, bunkerRings) && !inAny(0, 0, waterRings)) {
+                    return noSnap('Fairway');
+                }
+                let bestCand = null;
+                let bestDist = Infinity;
+                // If drifted into a fairway bunker, also test stepping just outside the bunker onto surrounding fairway
+                bunkerRings.forEach(bRing => {
+                    if (!inRing(0, 0, bRing)) return;
+                    edgeSamplesForRing(bRing).forEach(s => {
+                        [1.5, 2.5].forEach(off => {
+                            const cx = s.x + off * s.outX, cy = s.y + off * s.outY;
+                            const d = Math.hypot(cx, cy);
+                            if (d < bestDist && d <= MAX_SNAP_YDS && inAny(cx, cy, fairwayRings) && !inAny(cx, cy, bunkerRings) && !inAny(cx, cy, waterRings)) {
+                                bestDist = d;
+                                bestCand = [cx, cy];
+                            }
+                        });
+                    });
+                });
+                fairwayRings.forEach(fRing => {
+                    edgeSamplesForRing(fRing).forEach(s => {
+                        [1.6, 0.8, 2.6].forEach(inOff => {
+                            const cx = s.x - inOff * s.outX, cy = s.y - inOff * s.outY;
+                            const d = Math.hypot(cx, cy);
+                            if (d < bestDist && d <= MAX_SNAP_YDS && inRing(cx, cy, fRing) && !inAny(cx, cy, bunkerRings) && !inAny(cx, cy, waterRings)) {
+                                bestDist = d;
+                                bestCand = [cx, cy];
+                            }
+                        });
+                    });
+                });
+                return bestCand ? commitCandidate(bestCand[0], bestCand[1]) : noSnap(rawDetected);
+            }
+
+            // CASE 4: SAND / BUNKER (Inside nearest Bunker polygon)
+            if (targetLie === 'Sand') {
+                if (bunkerRings.length === 0 || inAny(0, 0, bunkerRings)) return noSnap(rawDetected);
+                let bestCand = null;
+                let bestDist = Infinity;
+                bunkerRings.forEach(bRing => {
+                    const [centX, centY] = ringCentroidXY(bRing);
+                    const dCent = Math.hypot(centX, centY);
+                    if (dCent < bestDist && dCent <= MAX_SNAP_YDS && inRing(centX, centY, bRing)) {
+                        bestDist = dCent;
+                        bestCand = [centX, centY];
+                    }
+                    edgeSamplesForRing(bRing).forEach(s => {
+                        [1.4, 0.7].forEach(inOff => {
+                            const cx = s.x - inOff * s.outX, cy = s.y - inOff * s.outY;
+                            const d = Math.hypot(cx, cy);
+                            if (d < bestDist && d <= MAX_SNAP_YDS && inRing(cx, cy, bRing)) {
+                                bestDist = d;
+                                bestCand = [cx, cy];
+                            }
+                        });
+                    });
+                });
+                return bestCand ? commitCandidate(bestCand[0], bestCand[1]) : noSnap(rawDetected);
+            }
+
+            // CASE 5: GREEN (Inside hole Putting Green polygon)
+            if (targetLie === 'Green') {
+                if (!greenRing || inRing(0, 0, greenRing)) return noSnap(rawDetected);
+                let bestCand = null;
+                let bestDist = Infinity;
+                edgeSamplesForRing(greenRing).forEach(s => {
+                    [1.5, 0.8].forEach(inOff => {
+                        const cx = s.x - inOff * s.outX, cy = s.y - inOff * s.outY;
+                        const d = Math.hypot(cx, cy);
+                        if (d < bestDist && d <= MAX_SNAP_YDS && inRing(cx, cy, greenRing)) {
+                            bestDist = d;
+                            bestCand = [cx, cy];
+                        }
+                    });
+                });
+                return bestCand ? commitCandidate(bestCand[0], bestCand[1]) : noSnap(rawDetected);
+            }
+
+            // CASE 6: TEE (Inside nearest Tee Box polygon within 18 yds)
+            if (targetLie === 'Tee') {
+                if (teeRings.length === 0 || inAny(0, 0, teeRings)) return noSnap(rawDetected);
+                let bestCand = null;
+                let bestDist = 18;
+                teeRings.forEach(tRing => {
+                    const [centX, centY] = ringCentroidXY(tRing);
+                    const dCent = Math.hypot(centX, centY);
+                    if (dCent < bestDist && inRing(centX, centY, tRing)) {
+                        bestDist = dCent;
+                        bestCand = [centX, centY];
+                    }
+                    edgeSamplesForRing(tRing).forEach(s => {
+                        const cx = s.x - 0.9 * s.outX, cy = s.y - 0.9 * s.outY;
+                        const d = Math.hypot(cx, cy);
+                        if (d < bestDist && inRing(cx, cy, tRing)) {
+                            bestDist = d;
+                            bestCand = [cx, cy];
+                        }
+                    });
+                });
+                return bestCand ? commitCandidate(bestCand[0], bestCand[1]) : noSnap(rawDetected);
+            }
+
+            return noSnap(rawDetected);
+        }
+
         function runWatchAndVoiceFusionPreview() {
             const container = document.getElementById('fusionPreviewContainer');
             if (!container) return;
@@ -7178,17 +7628,59 @@
 
                 if (narratedList.length === 0) return;
 
-                // Fairway center aim coordinate = midpoint along Tee -> Green (or OSM golf=hole inflection)
-                const fwyCenterLat = (teeLat + greenLat) / 2;
-                const fwyCenterLon = (teeLon + greenLon) / 2;
+                // Fairway center aim coordinate = OSM dogleg pivot when present, else midpoint along Tee -> Green
+                const fwyCenterLat = h.doglegLat || ((teeLat + greenLat) / 2);
+                const fwyCenterLon = h.doglegLon || ((teeLon + greenLon) / 2);
+
+                // First pass: resolve & geometrically snap every shot's origin GPS coordinate to its narrated play area
+                // (e.g., if watch GPS drifted into a greenside bunker when golfer said "chip from the fringe", or GPS
+                // landed in the fairway when golfer said "from the rough", move the coordinate onto the nearest Fringe/Rough!).
+                // Doing this first ensures BOTH the incoming shot's landing spot/distance AND the outgoing shot's origin/distance
+                // reflect the corrected turf coordinate!
+                const resolvedStarts = narratedList.map((ns, idx) => {
+                    const rawPt = holeStrikes[idx] || (idx === 0
+                        ? { lat: teeLat, lon: teeLon, timeMs: Date.now() }
+                        : { lat: greenLat, lon: greenLon, timeMs: Date.now() });
+                    if (!holeStrikes[idx]) {
+                        return { lat: rawPt.lat, lon: rawPt.lon, timeMs: rawPt.timeMs, snapped: false, rawLie: null, movedYds: 0 };
+                    }
+                    const prevLateral = idx > 0 ? (narratedList[idx - 1].lateralTendency || 'Center') : 'Center';
+                    const snapRes = snapGpsPointToNarratedTurf(rawPt.lat, rawPt.lon, ns.lie, {
+                        holeNum: hNum,
+                        teeLat,
+                        teeLon,
+                        greenLat,
+                        greenLon,
+                        lateralHint: prevLateral !== 'Center' ? prevLateral : (ns.lateralTendency || 'Center')
+                    });
+                    return {
+                        lat: snapRes.lat,
+                        lon: snapRes.lon,
+                        rawLat: rawPt.lat,
+                        rawLon: rawPt.lon,
+                        timeMs: rawPt.timeMs,
+                        snapped: snapRes.snapped,
+                        rawLie: snapRes.rawLie,
+                        movedYds: snapRes.movedYds
+                    };
+                });
 
                 narratedList.forEach((ns, idx) => {
-                    const startPt = holeStrikes[idx] || (idx === 0 ? { lat: teeLat, lon: teeLon, timeMs: Date.now() } : { lat: greenLat, lon: greenLon, timeMs: Date.now() });
-                    let endPt = holeStrikes[idx + 1] || null;
+                    const startPt = resolvedStarts[idx];
+                    let endPt = (idx + 1 < resolvedStarts.length && holeStrikes[idx + 1])
+                        ? resolvedStarts[idx + 1]
+                        : null;
 
-                    // If golfer didn't click Lap on putts, anchor approach end coordinate to Green Center (per default rule!)
+                    // If golfer didn't click Lap on putts, anchor approach end coordinate to Green Center (or nearest Fringe/Bunker/Rough if missed green!)
                     if (!endPt && ns.club !== 'Putter' && ns.club !== 'Penalty') {
-                        endPt = { lat: greenLat, lon: greenLon };
+                        if (ns.endLie && ns.endLie !== 'Green') {
+                            const landSnap = snapGpsPointToNarratedTurf(greenLat, greenLon, ns.endLie, {
+                                holeNum: hNum, teeLat, teeLon, greenLat, greenLon, lateralHint: ns.lateralTendency || 'Center'
+                            });
+                            endPt = { lat: landSnap.lat, lon: landSnap.lon };
+                        } else {
+                            endPt = { lat: greenLat, lon: greenLon };
+                        }
                     }
 
                     let distYds = 0;
@@ -7214,7 +7706,7 @@
                         hole: hNum,
                         shot: idx + 1,
                         club: ns.club,
-                        lie: ns.lie, // Voice-locked lie overrides GPS edge noise!
+                        lie: ns.lie, // Voice-locked lie + polygon-snapped coordinate overrides GPS border error!
                         endLie: ns.endLie || 'Green',
                         aimTarget: ns.aimTarget || 'Fairway Center',
                         lateralOffsetYds: lateralOffsetYds,
@@ -7224,6 +7716,8 @@
                         greenLon: greenLon,
                         shotLat: startPt.lat,
                         shotLon: startPt.lon,
+                        gpsSnappedFrom: startPt.snapped ? startPt.rawLie : null,
+                        gpsSnapYards: startPt.snapped ? startPt.movedYds : 0,
                         timestamp: new Date(startPt.timeMs || Date.now()).toISOString()
                     });
                 });
@@ -7241,12 +7735,13 @@
             }
 
             const fullSwings = previewFusedShots.filter(s => s.club && s.club !== 'Putter' && s.club !== 'Penalty' && s.distance > 0);
+            const snappedCount = previewFusedShots.filter(s => s.gpsSnappedFrom).length;
             const holesSet = new Set(previewFusedShots.map(s => s.hole));
 
             let html = `
                 <div class="bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-2.5 flex items-center justify-between text-[10px]">
-                    <span class="font-extrabold text-emerald-300">✅ Fused ${previewFusedShots.length} Strokes across ${holesSet.size} Holes</span>
-                    <span class="text-slate-300 font-bold">${fullSwings.length} Club Distances Computed</span>
+                    <span class="font-extrabold text-emerald-300">✅ Fused ${previewFusedShots.length} Strokes • ${holesSet.size} Holes</span>
+                    <span class="text-amber-300 font-bold">${snappedCount > 0 ? `${snappedCount} GPS Drift${snappedCount > 1 ? 's' : ''} Snapped` : `${fullSwings.length} Club Distances`}</span>
                 </div>
                 <div class="space-y-1.5 max-h-[250px] overflow-y-auto no-scrollbar pr-0.5">
             `;
@@ -7255,14 +7750,18 @@
                 const missTxt = (s.club !== 'Putter' && s.club !== 'Penalty')
                     ? (s.lateralOffsetYds === 0 ? 'Center' : (s.lateralOffsetYds < 0 ? `${Math.abs(s.lateralOffsetYds)}y L` : `${s.lateralOffsetYds}y R`))
                     : '';
+                const snapPill = s.gpsSnappedFrom
+                    ? `<span class="text-[8px] px-1.5 py-0.5 rounded bg-amber-400/15 border border-amber-400/35 text-amber-300 font-bold" title="Moved ${s.gpsSnapYards}y from GPS ${escapeHtml(s.gpsSnappedFrom)} onto nearest ${escapeHtml(s.lie)}">GPS ${escapeHtml(s.gpsSnappedFrom)}➔${escapeHtml(s.lie)} (${s.gpsSnapYards}y)</span>`
+                    : '';
                 html += `
-                    <div class="bg-slate-950/70 border border-slate-800/80 rounded-lg px-2.5 py-1.5 flex items-center justify-between text-[10px]">
-                        <div class="flex items-center gap-2">
+                    <div class="bg-slate-950/70 border border-slate-800/80 rounded-lg px-2.5 py-1.5 flex items-center justify-between text-[10px] gap-1">
+                        <div class="flex items-center gap-1.5 flex-wrap min-w-0">
                             <span class="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 font-black text-emerald-400 text-[9px]">H${s.hole}•S${s.shot}</span>
                             <span class="font-extrabold text-white">${escapeHtml(s.club)}</span>
                             <span class="text-slate-400 font-semibold">${escapeHtml(s.lie)} → ${escapeHtml(s.endLie)}</span>
+                            ${snapPill}
                         </div>
-                        <div class="flex items-center gap-2">
+                        <div class="flex items-center gap-2 flex-shrink-0">
                             ${missTxt ? `<span class="text-[8.5px] text-slate-400 font-bold">${missTxt}</span>` : ''}
                             <span class="font-black text-emerald-400">${s.distance}y</span>
                         </div>
